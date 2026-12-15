@@ -251,14 +251,23 @@ function newWorkout(fields) {
   const w = Object.assign({ id: uid('w'), date: today(), kind: 'gym', status: 'active', startedAt: new Date().toISOString(), title: 'Тренировка' }, fields);
   put('workouts', w); return w;
 }
+/** Подходы элемента программы: [{reps, weight}] — из детальной росписи или из «N × повт × вес». */
+function progItemSets(it) {
+  if (Array.isArray(it.detail) && it.detail.length) return it.detail;
+  const n = Math.max(1, Number(it.sets) || 3);
+  return Array.from({ length: n }, () => ({ reps: it.reps, weight: it.weight }));
+}
 function startEmpty() { const w = newWorkout({}); closeModal(); go('workout', { id: w.id }); }
 function startProgram(pid) {
   const p = S.programs[pid]; const w = newWorkout({ title: p.name, programId: pid });
   const rows = [];
   (p.items || []).forEach((it, i) => {
-    const lw = lastWeight(it.exerciseId); const tw = num(it.weight);
-    for (let k = 1; k <= (Number(it.sets) || 3); k++)
-      rows.push({ id: uid('s'), workoutId: w.id, exerciseId: it.exerciseId, order: i + 1, setNo: k, weight: lw != null ? lw : tw, reps: num(it.reps), done: 0, note: k === 1 ? (it.note || '') : '' });
+    const lw = lastWeight(it.exerciseId);
+    const plan = progItemSets(it);
+    plan.forEach((d, k) => {
+      const tw = num(d.weight);
+      rows.push({ id: uid('s'), workoutId: w.id, exerciseId: it.exerciseId, order: i + 1, setNo: k + 1, weight: tw != null ? tw : lw, reps: num(d.reps), done: 0, note: k === 0 ? (it.note || '') : '' });
+    });
   });
   if (rows.length) put('sets', rows);
   closeModal(); go('workout', { id: w.id });
@@ -383,10 +392,20 @@ V.program = (p) => {
   h += items.map((it, i) => `<div class="ex"><div class="ex-head"><div class="name" data-act="go" data-v="exercise" data-id="${it.exerciseId}">${i + 1}. ${esc(exName(it.exerciseId))}</div>
     <button class="x" data-act="progMove" data-i="${i}" data-dir="-1">↑</button><button class="x" data-act="progMove" data-i="${i}" data-dir="1">↓</button>
     <button class="x" data-act="progDel" data-i="${i}">✕</button></div>
-    <div class="row"><label class="f"><span>Подходы</span><input class="i" inputmode="numeric" data-pi="${i}" data-k="sets" value="${esc(it.sets)}"></label>
+    ${Array.isArray(it.detail) && it.detail.length ? `
+    <table class="sets"><tr><th></th><th>Вес, кг</th><th>Повт.</th><th></th></tr>
+    ${it.detail.map((d, j) => `<tr><td class="n">${j + 1}</td>
+      <td><input inputmode="decimal" data-pd="${i}" data-j="${j}" data-k="weight" value="${esc(d.weight)}" placeholder="авто"></td>
+      <td><input data-pd="${i}" data-j="${j}" data-k="reps" value="${esc(d.reps)}" placeholder="max"></td>
+      <td><button class="x" data-act="progSetDel" data-i="${i}" data-j="${j}">✕</button></td></tr>`).join('')}</table>
+    <div class="row between"><button class="link" data-act="progSetAdd" data-i="${i}">+ подход</button>
+      <button class="link" data-act="progDetail" data-i="${i}" data-on="0">Одинаково для всех подходов</button></div>`
+    : `<div class="row"><label class="f"><span>Подходы</span><input class="i" inputmode="numeric" data-pi="${i}" data-k="sets" value="${esc(it.sets)}"></label>
     <label class="f"><span>Повторы</span><input class="i" data-pi="${i}" data-k="reps" value="${esc(it.reps)}"></label>
-    <label class="f"><span>Вес, кг</span><input class="i" inputmode="decimal" data-pi="${i}" data-k="weight" value="${esc(it.weight)}"></label></div>
-    <input class="i" data-pi="${i}" data-k="note" value="${esc(it.note)}" placeholder="заметка (настройки тренажёра, темп…)"></div>`).join('');
+    <label class="f"><span>Вес, кг</span><input class="i" inputmode="decimal" data-pi="${i}" data-k="weight" value="${esc(it.weight)}" placeholder="авто"></label></div>
+    <button class="link" data-act="progDetail" data-i="${i}" data-on="1">📝 Расписать каждый подход</button>`}
+    <input class="i mt" data-pi="${i}" data-k="note" value="${esc(it.note)}" placeholder="заметка (настройки тренажёра, темп…)"></div>`).join('');
+  if (items.length) h += `<div class="hint">Пустой вес = подставится последний рабочий вес из истории.</div>`;
   h += `<button class="btn sec mt" data-act="progAdd">+ Упражнение</button>
     <button class="btn mt" data-act="startProgram" data-id="${pr.id}">▶️ Начать по программе</button>
     <button class="btn danger mt" data-act="delProgram" data-id="${pr.id}">Удалить программу</button>`;
@@ -609,12 +628,23 @@ const A = {
   toProgram: (d) => {
     const w = S.workouts[d.id];
     const items = groupSets(workoutSets(w.id)).map(g => { const ws = g.sets.map(s => s.weight).filter(x => x != null);
-      return { exerciseId: g.exerciseId, sets: g.sets.length, reps: g.sets[0].reps ?? 'max', weight: ws.length ? Math.max(...ws) : '', note: '' }; });
+      const same = g.sets.every(s => s.reps === g.sets[0].reps && s.weight === g.sets[0].weight);
+      const it = { exerciseId: g.exerciseId, sets: g.sets.length, reps: g.sets[0].reps ?? 'max', weight: ws.length ? Math.max(...ws) : '', note: '' };
+      if (!same) it.detail = g.sets.map(s => ({ reps: s.reps ?? '', weight: s.weight ?? '' }));
+      return it; });
     const p = { id: uid('p'), name: w.title || 'Новая программа', notes: '', items, archived: 0 };
     put('programs', p); go('program', { id: p.id }); toast('Программа создана');
   },
   newProgram: () => { const p = { id: uid('p'), name: 'Новая программа', notes: '', items: [], archived: 0 }; put('programs', p); go('program', { id: p.id }); },
-  progAdd: () => { const pid = cur().id; pickExercise((exId) => { const p = S.programs[pid]; const lw = lastWeight(exId); p.items = (p.items || []).concat([{ exerciseId: exId, sets: 3, reps: 10, weight: lw ?? '', note: '' }]); put('programs', p); closeModal(); render(); }); },
+  progAdd: () => { const pid = cur().id; pickExercise((exId) => { const p = S.programs[pid]; p.items = (p.items || []).concat([{ exerciseId: exId, sets: 3, reps: 10, weight: '', note: '' }]); put('programs', p); closeModal(); render(); }); },
+  progDetail: (d) => {
+    const p = S.programs[cur().id]; const it = p.items[Number(d.i)];
+    if (d.on === '1') { it.detail = progItemSets(it).map(x => ({ reps: x.reps ?? '', weight: x.weight ?? '' })); }
+    else { const f = it.detail && it.detail[0] || {}; it.sets = (it.detail || []).length || it.sets; it.reps = f.reps ?? it.reps; it.weight = f.weight ?? it.weight; delete it.detail; }
+    put('programs', p); render();
+  },
+  progSetAdd: (d) => { const p = S.programs[cur().id]; const it = p.items[Number(d.i)]; const last = it.detail[it.detail.length - 1] || {}; it.detail.push({ reps: last.reps ?? '', weight: last.weight ?? '' }); it.sets = it.detail.length; put('programs', p); render(); },
+  progSetDel: (d) => { const p = S.programs[cur().id]; const it = p.items[Number(d.i)]; it.detail.splice(Number(d.j), 1); it.sets = it.detail.length; if (!it.detail.length) { delete it.detail; it.sets = 1; } put('programs', p); render(); },
   progDel: (d) => { const p = S.programs[cur().id]; p.items.splice(Number(d.i), 1); put('programs', p); render(); },
   progMove: (d) => { const p = S.programs[cur().id]; const i = Number(d.i), j = i + Number(d.dir); if (j < 0 || j >= p.items.length) return; [p.items[i], p.items[j]] = [p.items[j], p.items[i]]; put('programs', p); render(); },
   delProgram: async (d) => { if (await confirmAsk('Удалить программу?')) { del('programs', d.id); back(); } },
@@ -661,6 +691,7 @@ document.addEventListener('change', (e) => {
   if (el.dataset.sf) { const s = S.sets[el.dataset.id]; if (!s) return; s[el.dataset.sf] = num(el.value); put('sets', s); return; }
   if (el.dataset.wf) { const w = S.workouts[c.id]; const f = el.dataset.wf; w[f] = (f === 'durationMin' || f === 'distanceKm') ? num(el.value) : el.value; put('workouts', w); return; }
   if (el.dataset.pf) { const p = S.programs[c.id]; p[el.dataset.pf] = el.value; put('programs', p); return; }
+  if (el.dataset.pd !== undefined) { const p = S.programs[c.id]; p.items[Number(el.dataset.pd)].detail[Number(el.dataset.j)][el.dataset.k] = el.value.trim(); put('programs', p); return; }
   if (el.dataset.pi !== undefined) { const p = S.programs[c.id]; p.items[Number(el.dataset.pi)][el.dataset.k] = el.value; put('programs', p); return; }
   if (el.dataset.ef) { const x = S.exercises[c.id]; x[el.dataset.ef] = el.value; put('exercises', x); if (el.dataset.ef === 'name') setTitle(x.name); return; }
   if (el.dataset.set) { setSetting(el.dataset.set, el.value.trim()); render(); }
