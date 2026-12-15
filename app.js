@@ -7,7 +7,7 @@
 const tg = window.Telegram && window.Telegram.WebApp;
 const inTG = !!(tg && tg.initData);
 const ENT = ['exercises', 'programs', 'workouts', 'sets', 'steps', 'settings'];
-const NUMF = { sets: ['order', 'setNo', 'weight', 'reps', 'done'], workouts: ['durationMin', 'distanceKm', 'archiveNo'],
+const NUMF = { sets: ['order', 'setNo', 'weight', 'reps', 'done', 'rest'], workouts: ['durationMin', 'distanceKm', 'archiveNo'],
   steps: ['steps'], exercises: ['archived'], programs: ['archived'] };
 const LS = { state: 'gym.state.v1', queue: 'gym.queue.v1', cfg: 'gym.cfg.v1' };
 const DOW = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'];
@@ -88,12 +88,12 @@ const setting = (k, def) => (S.settings[k] && S.settings[k].value !== '' && S.se
 const setSetting = (k, v) => put('settings', { id: k, value: String(v) });
 
 // ------------------------------------------------------------------ синхронизация
-async function api(action, payload = {}) {
+async function api(action, payload = {}, opts = {}) {
   if (!cfg.apiUrl) throw new Error('Не указан адрес бэкенда');
   const body = Object.assign({ action }, payload);
   if (inTG) body.initData = tg.initData;
   if (cfg.apiKey) body.key = cfg.apiKey;
-  const r = await fetch(cfg.apiUrl, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(body), redirect: 'follow' });
+  const r = await fetch(cfg.apiUrl, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(body), redirect: 'follow', keepalive: !!opts.keepalive });
   const j = await r.json();
   if (!j.ok) throw new Error(j.error || 'Ошибка сервера');
   return j;
@@ -255,7 +255,7 @@ function newWorkout(fields) {
 function progItemSets(it) {
   if (Array.isArray(it.detail) && it.detail.length) return it.detail;
   const n = Math.max(1, Number(it.sets) || 3);
-  return Array.from({ length: n }, () => ({ reps: it.reps, weight: it.weight }));
+  return Array.from({ length: n }, () => ({ reps: it.reps, weight: it.weight, rest: it.rest }));
 }
 function startEmpty() { const w = newWorkout({}); closeModal(); go('workout', { id: w.id }); }
 function startProgram(pid) {
@@ -266,7 +266,7 @@ function startProgram(pid) {
     const plan = progItemSets(it);
     plan.forEach((d, k) => {
       const tw = num(d.weight);
-      rows.push({ id: uid('s'), workoutId: w.id, exerciseId: it.exerciseId, order: i + 1, setNo: k + 1, weight: tw != null ? tw : lw, reps: num(d.reps), done: 0, note: k === 0 ? (it.note || '') : '' });
+      rows.push({ id: uid('s'), workoutId: w.id, exerciseId: it.exerciseId, order: i + 1, setNo: k + 1, weight: tw != null ? tw : lw, reps: num(d.reps), rest: num(d.rest), done: 0, note: k === 0 ? (it.note || '') : '' });
     });
   });
   if (rows.length) put('sets', rows);
@@ -275,7 +275,7 @@ function startProgram(pid) {
 function startFrom(srcId) {
   const src = S.workouts[srcId];
   const w = newWorkout({ title: src.title || 'Тренировка', programId: src.programId || '' });
-  const rows = workoutSets(srcId).map(s => ({ id: uid('s'), workoutId: w.id, exerciseId: s.exerciseId, order: s.order, setNo: s.setNo, weight: s.weight, reps: s.reps, done: 0, note: s.note || '' }));
+  const rows = workoutSets(srcId).map(s => ({ id: uid('s'), workoutId: w.id, exerciseId: s.exerciseId, order: s.order, setNo: s.setNo, weight: s.weight, reps: s.reps, rest: s.rest ?? null, done: 0, note: s.note || '' }));
   if (rows.length) put('sets', rows);
   if (src.archiveNo && !src.date) { setSetting('archivePointer', src.archiveNo); w.notes = 'По плану тренера: ' + src.title; put('workouts', w); }
   closeModal(); go('workout', { id: w.id });
@@ -306,10 +306,11 @@ V.workout = (p) => {
       <button class="x" data-act="removeEx" data-wid="${w.id}" data-order="${g.order}" data-ex="${g.exerciseId}">✕</button></div>
       ${hist ? `<div class="ex-prev">Прошлый раз${hist.w.date ? ' (' + fmtDate(hist.w.date) + ')' : ''}: ${esc(summarizeSets(hist.sets))}</div>` : '<div class="ex-prev">Впервые</div>'}
       ${raw ? `<div class="note-raw">${esc(raw.note)}</div>` : ''}
-      <table class="sets"><tr><th></th><th>Вес, кг</th><th>Повт.</th><th></th><th></th></tr>
+      <table class="sets"><tr><th></th><th>Вес, кг</th><th>Повт.</th><th class="rc">Отдых, с</th><th></th><th></th></tr>
       ${g.sets.map((s, i) => `<tr class="${s.done ? 'done' : ''}"><td class="n">${i + 1}</td>
         <td><input inputmode="decimal" data-sf="weight" data-id="${s.id}" value="${s.weight == null ? '' : fw(s.weight)}" placeholder="—"></td>
         <td><input inputmode="numeric" data-sf="reps" data-id="${s.id}" value="${s.reps ?? ''}" placeholder="max"></td>
+        <td class="rc"><input inputmode="numeric" data-sf="rest" data-id="${s.id}" value="${s.rest ?? ''}" placeholder="${esc(setting('restSec', 90))}"></td>
         <td><button class="chk" data-act="toggleSet" data-id="${s.id}">✓</button></td>
         <td><button class="x" data-act="delSet" data-id="${s.id}">✕</button></td></tr>`).join('')}
       </table><button class="link" data-act="addSet" data-wid="${w.id}" data-order="${g.order}" data-ex="${g.exerciseId}">+ подход</button></div>`;
@@ -393,19 +394,21 @@ V.program = (p) => {
     <button class="x" data-act="progMove" data-i="${i}" data-dir="-1">↑</button><button class="x" data-act="progMove" data-i="${i}" data-dir="1">↓</button>
     <button class="x" data-act="progDel" data-i="${i}">✕</button></div>
     ${Array.isArray(it.detail) && it.detail.length ? `
-    <table class="sets"><tr><th></th><th>Вес, кг</th><th>Повт.</th><th></th></tr>
+    <table class="sets"><tr><th></th><th>Вес, кг</th><th>Повт.</th><th class="rc">Отдых, с</th><th></th></tr>
     ${it.detail.map((d, j) => `<tr><td class="n">${j + 1}</td>
       <td><input inputmode="decimal" data-pd="${i}" data-j="${j}" data-k="weight" value="${esc(d.weight)}" placeholder="авто"></td>
       <td><input data-pd="${i}" data-j="${j}" data-k="reps" value="${esc(d.reps)}" placeholder="max"></td>
+      <td class="rc"><input inputmode="numeric" data-pd="${i}" data-j="${j}" data-k="rest" value="${esc(d.rest)}" placeholder="${esc(setting('restSec', 90))}"></td>
       <td><button class="x" data-act="progSetDel" data-i="${i}" data-j="${j}">✕</button></td></tr>`).join('')}</table>
     <div class="row between"><button class="link" data-act="progSetAdd" data-i="${i}">+ подход</button>
       <button class="link" data-act="progDetail" data-i="${i}" data-on="0">Одинаково для всех подходов</button></div>`
     : `<div class="row"><label class="f"><span>Подходы</span><input class="i" inputmode="numeric" data-pi="${i}" data-k="sets" value="${esc(it.sets)}"></label>
     <label class="f"><span>Повторы</span><input class="i" data-pi="${i}" data-k="reps" value="${esc(it.reps)}"></label>
-    <label class="f"><span>Вес, кг</span><input class="i" inputmode="decimal" data-pi="${i}" data-k="weight" value="${esc(it.weight)}" placeholder="авто"></label></div>
+    <label class="f"><span>Вес, кг</span><input class="i" inputmode="decimal" data-pi="${i}" data-k="weight" value="${esc(it.weight)}" placeholder="авто"></label>
+    <label class="f"><span>Отдых, с</span><input class="i" inputmode="numeric" data-pi="${i}" data-k="rest" value="${esc(it.rest)}" placeholder="${esc(setting('restSec', 90))}"></label></div>
     <button class="link" data-act="progDetail" data-i="${i}" data-on="1">📝 Расписать каждый подход</button>`}
     <input class="i mt" data-pi="${i}" data-k="note" value="${esc(it.note)}" placeholder="заметка (настройки тренажёра, темп…)"></div>`).join('');
-  if (items.length) h += `<div class="hint">Пустой вес = подставится последний рабочий вес из истории.</div>`;
+  if (items.length) h += `<div class="hint">Пустой вес = подставится последний рабочий вес из истории. Отдых — пауза <b>после</b> подхода; пусто = общий таймер из настроек, 0 = без паузы (дропсет). Для кластера: короткий отдых внутри (10–20 с) и длинный после последнего мини-подхода.</div>`;
   h += `<button class="btn sec mt" data-act="progAdd">+ Упражнение</button>
     <button class="btn mt" data-act="startProgram" data-id="${pr.id}">▶️ Начать по программе</button>
     <button class="btn danger mt" data-act="delProgram" data-id="${pr.id}">Удалить программу</button>`;
@@ -542,7 +545,9 @@ V.settings = () => {
     ${inTG ? '<div class="hint">В Telegram доступ подтверждается подписью Telegram — ключ не нужен.</div>' : `<label class="f"><span>API-ключ (для входа из браузера)</span><input class="i" id="cfgKey" value="${esc(cfg.apiKey)}"></label>`}
     <div class="btns mt"><button class="btn" data-act="saveCfg">Сохранить и проверить</button><button class="btn sec" data-act="pullNow">Загрузить из таблицы</button></div>
     <div class="hint mt">Статус: ${cfg.apiUrl ? (sync.status === 'error' ? '⚠️ ' + esc(sync.err) : 'подключено') : 'данные только на этом устройстве'}. В очереди изменений: ${queue.length}.</div></div>
-    <div class="card"><h3>Тренировка</h3><label class="f"><span>Таймер отдыха, сек (0 — выкл.)</span><input class="i" inputmode="numeric" data-set="restSec" value="${esc(setting('restSec', 90))}"></label></div>
+    <div class="card"><h3>Тренировка</h3><label class="f"><span>Таймер отдыха по умолчанию, сек (0 — выкл.)</span><input class="i" inputmode="numeric" data-set="restSec" value="${esc(setting('restSec', 90))}"></label>
+    <label class="f"><span>Уведомление от бота, когда отдых закончился</span><select class="i" data-set="restPush"><option value="1" ${setting('restPush', '1') === '1' ? 'selected' : ''}>Включено</option><option value="0" ${setting('restPush', '1') === '0' ? 'selected' : ''}>Выключено</option></select></label>
+    <div class="hint">Бот пришлёт сообщение в чат — обычное push-уведомление Telegram, даже если приложение свёрнуто. Нужна подключённая Google-таблица; максимум 5,5 мин отдыха.</div></div>
     <div class="card"><h3>Данные</h3>
       <button class="btn sec" data-act="importArchive">${imported ? '🔁 Повторно загрузить архив тренера' : '📒 Загрузить архив тренера'}</button>
       <div class="hint">${(window.SEED_ARCHIVE ? window.SEED_ARCHIVE.workouts.length : 0)} тренировок и ${(window.SEED_ARCHIVE ? window.SEED_ARCHIVE.exercises.length : 0)} упражнений из документа с тренером. Повторная загрузка не создаёт дублей.</div>
@@ -557,14 +562,30 @@ function closeModal() { $('#modal').hidden = true; $('#modal').innerHTML = ''; }
 $('#modal').addEventListener('click', (e) => { if (e.target.id === 'modal') closeModal(); });
 
 // ------------------------------------------------------------------ таймер отдыха
-let rest = { end: 0, t: null };
-function startRest() {
-  const sec = Number(setting('restSec', 90)); if (!sec) return;
-  rest.end = Date.now() + sec * 1000; clearInterval(rest.t); rest.t = setInterval(drawRest, 500); drawRest();
+let rest = { end: 0, t: null, id: '' };
+const restPushOn = () => !!cfg.apiUrl && setting('restPush', '1') === '1';
+function startRest(sec, text) {
+  if (sec == null) sec = Number(setting('restSec', 90));
+  if (!sec || sec <= 0) { stopRest(); return; } // 0 — без паузы (дропсет)
+  rest.end = Date.now() + sec * 1000; rest.id = uid('r'); clearInterval(rest.t); rest.t = setInterval(drawRest, 500); drawRest();
+  // уведомление от бота: сервер досчитает время, даже если приложение свёрнуто
+  if (restPushOn()) api('restStart', { id: rest.id, endAt: rest.end, text: text || '' }, { keepalive: true }).catch(() => {});
+}
+function stopRest() {
+  const had = rest.end > 0; rest.end = 0; clearInterval(rest.t); $('#restbar').hidden = true;
+  if (had && restPushOn()) api('restCancel', {}, { keepalive: true }).catch(() => {});
+}
+/** Текст для уведомления: что делать дальше. */
+function nextSetText(s) {
+  const sets = workoutSets(s.workoutId);
+  const nx = sets.find(x => !x.done && (x.order > s.order || (x.order === s.order && x.setNo > s.setNo)));
+  if (!nx) return 'Это был последний подход 💪';
+  return 'Дальше: ' + exName(nx.exerciseId) + ' — подход ' + nx.setNo + (nx.weight != null ? ', ' + fw(nx.weight) + ' кг' : '') + (nx.reps != null ? ' × ' + nx.reps : '');
 }
 function drawRest() {
   const bar = $('#restbar'); const left = Math.round((rest.end - Date.now()) / 1000);
   if (left <= 0) { clearInterval(rest.t); bar.hidden = true; if (rest.end) { haptic('success'); toast('Отдых окончен — следующий подход 💪'); } rest.end = 0; return; }
+  if (document.visibilityState === 'hidden') return;
   bar.hidden = false; bar.innerHTML = `⏱ Отдых <b>${Math.floor(left / 60)}:${pad(left % 60)}</b><button data-act="restAdd">+30</button><button data-act="restStop">✕</button>`;
 }
 
@@ -584,7 +605,7 @@ const A = {
     const sets = workoutSets(d.wid); const order = sets.length ? Math.max(...sets.map(s => s.order)) + 1 : 1;
     const h = exerciseHistory(exId, d.wid)[0];
     const tpl = h ? h.sets : [{ weight: null, reps: 10 }, { weight: null, reps: 10 }, { weight: null, reps: 10 }];
-    put('sets', tpl.map((s, i) => ({ id: uid('s'), workoutId: d.wid, exerciseId: exId, order, setNo: i + 1, weight: s.weight, reps: s.reps, done: 0, note: '' })));
+    put('sets', tpl.map((s, i) => ({ id: uid('s'), workoutId: d.wid, exerciseId: exId, order, setNo: i + 1, weight: s.weight, reps: s.reps, rest: s.rest ?? null, done: 0, note: '' })));
     closeModal(); render();
   }),
   pickEx: (d) => pickExercise.cb && pickExercise.cb(d.id),
@@ -600,10 +621,10 @@ const A = {
 
   addSet: (d) => {
     const g = workoutSets(d.wid).filter(s => s.order === Number(d.order)); const last = g[g.length - 1] || {};
-    put('sets', { id: uid('s'), workoutId: d.wid, exerciseId: d.ex, order: Number(d.order), setNo: g.length + 1, weight: last.weight ?? null, reps: last.reps ?? null, done: 0, note: '' }); render();
+    put('sets', { id: uid('s'), workoutId: d.wid, exerciseId: d.ex, order: Number(d.order), setNo: g.length + 1, weight: last.weight ?? null, reps: last.reps ?? null, rest: last.rest ?? null, done: 0, note: '' }); render();
   },
   delSet: (d) => { del('sets', d.id); render(); },
-  toggleSet: (d) => { const s = S.sets[d.id]; s.done = s.done ? 0 : 1; put('sets', s); if (s.done) { haptic('medium'); startRest(); } render(); },
+  toggleSet: (d) => { const s = S.sets[d.id]; s.done = s.done ? 0 : 1; put('sets', s); if (s.done) { haptic('medium'); startRest(s.rest, nextSetText(s)); } render(); },
   removeEx: async (d) => { if (!await confirmAsk('Убрать «' + exName(d.ex) + '» из тренировки?')) return; del('sets', workoutSets(d.wid).filter(s => s.order === Number(d.order)).map(s => s.id)); render(); },
   moveEx: (d) => {
     const groups = groupSets(workoutSets(d.wid)); const i = groups.findIndex(g => g.order === Number(d.order)); const j = i + Number(d.dir);
@@ -618,7 +639,7 @@ const A = {
     if (undone.length) del('sets', undone.filter(s => w.kind === 'gym').map(s => s.id)); // невыполненные подходы не сохраняем
     w.status = 'done'; w.finishedAt = new Date().toISOString();
     if (w.durationMin == null && w.startedAt) w.durationMin = Math.max(1, Math.round((Date.now() - new Date(w.startedAt)) / 60000));
-    put('workouts', w); haptic('success'); clearInterval(rest.t); $('#restbar').hidden = true;
+    put('workouts', w); haptic('success'); stopRest();
     stack = [{ v: 'home' }, { v: 'workoutView', id: w.id }]; render(); toast('Тренировка сохранена 💪');
   },
   deleteWorkout: async (d) => {
@@ -628,9 +649,9 @@ const A = {
   toProgram: (d) => {
     const w = S.workouts[d.id];
     const items = groupSets(workoutSets(w.id)).map(g => { const ws = g.sets.map(s => s.weight).filter(x => x != null);
-      const same = g.sets.every(s => s.reps === g.sets[0].reps && s.weight === g.sets[0].weight);
-      const it = { exerciseId: g.exerciseId, sets: g.sets.length, reps: g.sets[0].reps ?? 'max', weight: ws.length ? Math.max(...ws) : '', note: '' };
-      if (!same) it.detail = g.sets.map(s => ({ reps: s.reps ?? '', weight: s.weight ?? '' }));
+      const same = g.sets.every(s => s.reps === g.sets[0].reps && s.weight === g.sets[0].weight && (s.rest ?? null) === (g.sets[0].rest ?? null));
+      const it = { exerciseId: g.exerciseId, sets: g.sets.length, reps: g.sets[0].reps ?? 'max', weight: ws.length ? Math.max(...ws) : '', rest: g.sets[0].rest ?? '', note: '' };
+      if (!same) it.detail = g.sets.map(s => ({ reps: s.reps ?? '', weight: s.weight ?? '', rest: s.rest ?? '' }));
       return it; });
     const p = { id: uid('p'), name: w.title || 'Новая программа', notes: '', items, archived: 0 };
     put('programs', p); go('program', { id: p.id }); toast('Программа создана');
@@ -639,11 +660,11 @@ const A = {
   progAdd: () => { const pid = cur().id; pickExercise((exId) => { const p = S.programs[pid]; p.items = (p.items || []).concat([{ exerciseId: exId, sets: 3, reps: 10, weight: '', note: '' }]); put('programs', p); closeModal(); render(); }); },
   progDetail: (d) => {
     const p = S.programs[cur().id]; const it = p.items[Number(d.i)];
-    if (d.on === '1') { it.detail = progItemSets(it).map(x => ({ reps: x.reps ?? '', weight: x.weight ?? '' })); }
-    else { const f = it.detail && it.detail[0] || {}; it.sets = (it.detail || []).length || it.sets; it.reps = f.reps ?? it.reps; it.weight = f.weight ?? it.weight; delete it.detail; }
+    if (d.on === '1') { it.detail = progItemSets(it).map(x => ({ reps: x.reps ?? '', weight: x.weight ?? '', rest: x.rest ?? '' })); }
+    else { const f = it.detail && it.detail[0] || {}; it.sets = (it.detail || []).length || it.sets; it.reps = f.reps ?? it.reps; it.weight = f.weight ?? it.weight; it.rest = f.rest ?? it.rest; delete it.detail; }
     put('programs', p); render();
   },
-  progSetAdd: (d) => { const p = S.programs[cur().id]; const it = p.items[Number(d.i)]; const last = it.detail[it.detail.length - 1] || {}; it.detail.push({ reps: last.reps ?? '', weight: last.weight ?? '' }); it.sets = it.detail.length; put('programs', p); render(); },
+  progSetAdd: (d) => { const p = S.programs[cur().id]; const it = p.items[Number(d.i)]; const last = it.detail[it.detail.length - 1] || {}; it.detail.push({ reps: last.reps ?? '', weight: last.weight ?? '', rest: last.rest ?? '' }); it.sets = it.detail.length; put('programs', p); render(); },
   progSetDel: (d) => { const p = S.programs[cur().id]; const it = p.items[Number(d.i)]; it.detail.splice(Number(d.j), 1); it.sets = it.detail.length; if (!it.detail.length) { delete it.detail; it.sets = 1; } put('programs', p); render(); },
   progDel: (d) => { const p = S.programs[cur().id]; p.items.splice(Number(d.i), 1); put('programs', p); render(); },
   progMove: (d) => { const p = S.programs[cur().id]; const i = Number(d.i), j = i + Number(d.dir); if (j < 0 || j >= p.items.length) return; [p.items[i], p.items[j]] = [p.items[j], p.items[i]]; put('programs', p); render(); },
@@ -671,7 +692,8 @@ const A = {
     const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'trainings-' + today() + '.json'; a.click();
   },
   resetLocal: async () => { if (await confirmAsk('Удалить локальную копию? Данные в Google-таблице останутся.' + (queue.length ? ' Внимание: ' + queue.length + ' изменений ещё не отправлены!' : ''))) { localStorage.removeItem(LS.state); localStorage.removeItem(LS.queue); S = emptyState(); queue = []; render(); pull(true); } },
-  restAdd: () => { rest.end += 30000; drawRest(); }, restStop: () => { rest.end = 0; clearInterval(rest.t); $('#restbar').hidden = true; },
+  restAdd: () => { rest.end += 30000; drawRest(); if (restPushOn()) api('restUpdate', { id: rest.id, endAt: rest.end }, { keepalive: true }).catch(() => {}); },
+  restStop: () => stopRest(),
 };
 function newExerciseModal(name, cb) {
   A.createEx.cb = cb;
