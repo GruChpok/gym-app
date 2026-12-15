@@ -569,8 +569,22 @@ function startRest(sec, text) {
   if (!sec || sec <= 0) { stopRest(); return; } // 0 — без паузы (дропсет)
   rest.end = Date.now() + sec * 1000; rest.id = uid('r'); clearInterval(rest.t); rest.t = setInterval(drawRest, 500); drawRest();
   // уведомление от бота: сервер досчитает время, даже если приложение свёрнуто
-  if (restPushOn()) api('restStart', { id: rest.id, endAt: rest.end, text: text || '' }, { keepalive: true }).catch(() => {});
+  rest.armed = false;
+  if (restPushOn()) {
+    const id = rest.id;
+    api('restStart', { id, endAt: rest.end, text: text || '' }, { keepalive: true }).catch(() => {});
+    // сервер отвечает на restStart только после отдыха, поэтому приём подтверждаем отдельным запросом
+    const check = (n) => setTimeout(() => {
+      if (rest.id !== id || !rest.end) return;
+      api('restCheck', { id }).then(j => { if (rest.id === id) { rest.armed = !!j.armed; drawRest(); if (!j.armed && n < 4) check(n + 1); } }).catch(() => { if (n < 4) check(n + 1); });
+    }, n === 0 ? 1200 : 1500);
+    check(0);
+  }
 }
+/** Во время тренировки держим соединение с Google «тёплым», чтобы restStart успевал уйти до сворачивания Telegram. */
+setInterval(() => {
+  if (restPushOn() && document.visibilityState === 'visible' && activeWorkout()) fetch(cfg.apiUrl, { method: 'GET', cache: 'no-store' }).catch(() => {});
+}, 20000);
 function stopRest() {
   const had = rest.end > 0; rest.end = 0; clearInterval(rest.t); $('#restbar').hidden = true;
   if (had && restPushOn()) api('restCancel', {}, { keepalive: true }).catch(() => {});
@@ -586,7 +600,8 @@ function drawRest() {
   const bar = $('#restbar'); const left = Math.round((rest.end - Date.now()) / 1000);
   if (left <= 0) { clearInterval(rest.t); bar.hidden = true; if (rest.end) { haptic('success'); toast('Отдых окончен — следующий подход 💪'); } rest.end = 0; return; }
   if (document.visibilityState === 'hidden') return;
-  bar.hidden = false; bar.innerHTML = `⏱ Отдых <b>${Math.floor(left / 60)}:${pad(left % 60)}</b><button data-act="restAdd">+30</button><button data-act="restStop">✕</button>`;
+  const bell = restPushOn() ? (rest.armed ? '<span title="бот пришлёт уведомление">🔔</span>' : '<span title="передаю таймер боту…" style="opacity:.6">⏳</span>') : '';
+  bar.hidden = false; bar.innerHTML = `⏱ Отдых <b>${Math.floor(left / 60)}:${pad(left % 60)}</b>${bell}<button data-act="restAdd">+30</button><button data-act="restStop">✕</button>`;
 }
 
 // ------------------------------------------------------------------ действия
@@ -736,7 +751,7 @@ async function init() {
   render();
   if (cfg.apiUrl) pull(true);
   else if (!Object.keys(S.exercises).length && window.SEED_ARCHIVE) toast('Подсказка: загрузите архив тренера в ⚙️ Настройках', 3500);
-  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && cfg.apiUrl && !activeWorkout()) pull(true); else if (document.visibilityState === 'hidden') flush(); });
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && cfg.apiUrl) { if (!activeWorkout()) pull(true); else { sync.status = 'ok'; flush(); } } else if (document.visibilityState === 'hidden') flush(); });
   setInterval(() => { if (cfg.apiUrl && queue.length && !sync.busy) flush(); }, 30000);
 }
 init();
