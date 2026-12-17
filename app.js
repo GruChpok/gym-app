@@ -302,6 +302,8 @@ V.workout = (p) => {
     const hist = exerciseHistory(g.exerciseId, w.id)[0];
     const raw = g.sets.find(s => s.note);
     h += `<div class="ex"><div class="ex-head"><div class="name" data-act="go" data-v="exercise" data-id="${g.exerciseId}">${esc(exName(g.exerciseId))}</div>
+      ${w.status === 'active' ? `<span class="rest-chip" data-restk="${esc(restKey(w.id, g.exerciseId))}" data-started="${g.sets.some(s => s.done) && g.sets.some(s => !s.done) ? 1 : 0}"></span>
+      <button class="x" data-act="replaceEx" data-wid="${w.id}" data-order="${g.order}" data-ex="${g.exerciseId}" title="Заменить упражнение">⇄</button>` : ''}
       <button class="x" data-act="moveEx" data-wid="${w.id}" data-order="${g.order}" data-dir="-1">↑</button>
       <button class="x" data-act="removeEx" data-wid="${w.id}" data-order="${g.order}" data-ex="${g.exerciseId}">✕</button></div>
       ${hist ? `<div class="ex-prev">Прошлый раз${hist.w.date ? ' (' + fmtDate(hist.w.date) + ')' : ''}: ${esc(summarizeSets(hist.sets))}</div>` : '<div class="ex-prev">Впервые</div>'}
@@ -562,21 +564,28 @@ function closeModal() { $('#modal').hidden = true; $('#modal').innerHTML = ''; }
 $('#modal').addEventListener('click', (e) => { if (e.target.id === 'modal') closeModal(); });
 
 // ------------------------------------------------------------------ таймер отдыха
-let rest = { end: 0, t: null, id: '' };
+// У каждого упражнения свой таймер (ключ — тренировка + упражнение): при суперсете/чередовании
+// отдых одного упражнения продолжает идти, пока делаешь другое.
+const rests = {}; let restTick = null;
 const restPushOn = () => !!cfg.apiUrl && setting('restPush', '1') === '1';
-function startRest(sec, text) {
+const restKey = (wid, exId) => wid + '|' + exId;
+function startRest(s, sec, text) {
+  const key = restKey(s.workoutId, s.exerciseId);
   if (sec == null) sec = Number(setting('restSec', 90));
-  if (!sec || sec <= 0) { stopRest(); return; } // 0 — без паузы (дропсет)
-  rest.end = Date.now() + sec * 1000; rest.id = uid('r'); clearInterval(rest.t); rest.t = setInterval(drawRest, 500); drawRest();
+  if (!sec || sec <= 0) { stopRest(key); return; } // 0 — без паузы (дропсет)
+  const old = rests[key];
+  if (old && restPushOn()) api('restCancel', { id: old.id }, { keepalive: true }).catch(() => {});
+  const r = rests[key] = { key, ex: s.exerciseId, end: Date.now() + sec * 1000, id: uid('r'), armed: false };
+  if (!restTick) restTick = setInterval(drawRest, 500);
+  drawRest();
   // уведомление от бота: сервер досчитает время, даже если приложение свёрнуто
-  rest.armed = false;
   if (restPushOn()) {
-    const id = rest.id;
-    api('restStart', { id, endAt: rest.end, text: text || '' }, { keepalive: true }).catch(() => {});
+    const id = r.id;
+    api('restStart', { id, endAt: r.end, text: text || '' }, { keepalive: true }).catch(() => {});
     // сервер отвечает на restStart только после отдыха, поэтому приём подтверждаем отдельным запросом
     const check = (n) => setTimeout(() => {
-      if (rest.id !== id || !rest.end) return;
-      api('restCheck', { id }).then(j => { if (rest.id === id) { rest.armed = !!j.armed; drawRest(); if (!j.armed && n < 4) check(n + 1); } }).catch(() => { if (n < 4) check(n + 1); });
+      if (rests[key] !== r) return;
+      api('restCheck', { id }).then(j => { if (rests[key] === r) { r.armed = !!j.armed; drawRest(); if (!j.armed && n < 4) check(n + 1); } }).catch(() => { if (n < 4) check(n + 1); });
     }, n === 0 ? 1200 : 1500);
     check(0);
   }
@@ -585,23 +594,44 @@ function startRest(sec, text) {
 setInterval(() => {
   if (restPushOn() && document.visibilityState === 'visible' && activeWorkout()) fetch(cfg.apiUrl, { method: 'GET', cache: 'no-store' }).catch(() => {});
 }, 20000);
-function stopRest() {
-  const had = rest.end > 0; rest.end = 0; clearInterval(rest.t); $('#restbar').hidden = true;
-  if (had && restPushOn()) api('restCancel', {}, { keepalive: true }).catch(() => {});
+/** Остановить таймер упражнения (key) или все таймеры (без аргумента). */
+function stopRest(key) {
+  const keys = key ? [key] : Object.keys(rests);
+  keys.forEach(k => { const r = rests[k]; if (!r) return; delete rests[k]; if (restPushOn()) api('restCancel', { id: r.id }, { keepalive: true }).catch(() => {}); });
+  drawRest();
 }
-/** Текст для уведомления: что делать дальше. */
+/** Текст для уведомления: что делать дальше. Сначала — следующий подход этого же упражнения. */
 function nextSetText(s) {
   const sets = workoutSets(s.workoutId);
-  const nx = sets.find(x => !x.done && (x.order > s.order || (x.order === s.order && x.setNo > s.setNo)));
+  const same = sets.find(x => !x.done && x.exerciseId === s.exerciseId && x.order === s.order);
+  const nx = same || sets.find(x => !x.done && (x.order > s.order || (x.order === s.order && x.setNo > s.setNo)));
   if (!nx) return 'Это был последний подход 💪';
-  return 'Дальше: ' + exName(nx.exerciseId) + ' — подход ' + nx.setNo + (nx.weight != null ? ', ' + fw(nx.weight) + ' кг' : '') + (nx.reps != null ? ' × ' + nx.reps : '');
+  return (same ? 'Можно: ' : 'Дальше: ') + exName(nx.exerciseId) + ' — подход ' + nx.setNo + (nx.weight != null ? ', ' + fw(nx.weight) + ' кг' : '') + (nx.reps != null ? ' × ' + nx.reps : '');
 }
+const fmtLeft = (left) => Math.floor(left / 60) + ':' + pad(left % 60);
 function drawRest() {
-  const bar = $('#restbar'); const left = Math.round((rest.end - Date.now()) / 1000);
-  if (left <= 0) { clearInterval(rest.t); bar.hidden = true; if (rest.end) { haptic('success'); toast('Отдых окончен — следующий подход 💪'); } rest.end = 0; return; }
+  const bar = $('#restbar'); const now = Date.now();
+  Object.values(rests).forEach(r => {
+    if (r.end - now > 0) return;
+    delete rests[r.key]; haptic('success');
+    toast('Отдых окончен — можно: ' + exName(r.ex) + ' 💪', 3000);
+  });
+  const list = Object.values(rests); // порядок постоянный — строки не прыгают при +30
+  if (!list.length) { clearInterval(restTick); restTick = null; }
+  // плашки «отдых / можно» в карточках упражнений
+  document.querySelectorAll('[data-restk]').forEach(el => {
+    const r = rests[el.dataset.restk]; const left = r ? Math.round((r.end - now) / 1000) : 0;
+    const v = r ? '⏱ ' + fmtLeft(left) : (el.dataset.started === '1' ? '✅ можно' : '');
+    if (el.textContent !== v) { el.textContent = v; el.classList.toggle('on', !!r); }
+  });
+  if (!list.length) { bar.hidden = true; bar.innerHTML = ''; return; }
   if (document.visibilityState === 'hidden') return;
-  const bell = restPushOn() ? (rest.armed ? '<span title="бот пришлёт уведомление">🔔</span>' : '<span title="передаю таймер боту…" style="opacity:.6">⏳</span>') : '';
-  bar.hidden = false; bar.innerHTML = `⏱ Отдых <b>${Math.floor(left / 60)}:${pad(left % 60)}</b>${bell}<button data-act="restAdd">+30</button><button data-act="restStop">✕</button>`;
+  const many = list.length > 1;
+  bar.hidden = false; bar.innerHTML = list.map(r => {
+    const left = Math.max(0, Math.round((r.end - now) / 1000));
+    const bell = restPushOn() ? (r.armed ? '<span title="бот пришлёт уведомление">🔔</span>' : '<span title="передаю таймер боту…" style="opacity:.6">⏳</span>') : '';
+    return `<div class="rrow">${many ? `<span class="rname">${esc(exName(r.ex))}</span>` : '⏱ Отдых'} <b>${fmtLeft(left)}</b>${bell}<button data-act="restAdd" data-k="${esc(r.key)}">+30</button><button data-act="restStop" data-k="${esc(r.key)}">✕</button></div>`;
+  }).join('');
 }
 
 // ------------------------------------------------------------------ действия
@@ -639,8 +669,28 @@ const A = {
     put('sets', { id: uid('s'), workoutId: d.wid, exerciseId: d.ex, order: Number(d.order), setNo: g.length + 1, weight: last.weight ?? null, reps: last.reps ?? null, rest: last.rest ?? null, done: 0, note: '' }); render();
   },
   delSet: (d) => { del('sets', d.id); render(); },
-  toggleSet: (d) => { const s = S.sets[d.id]; s.done = s.done ? 0 : 1; put('sets', s); if (s.done) { haptic('medium'); startRest(s.rest, nextSetText(s)); } render(); },
-  removeEx: async (d) => { if (!await confirmAsk('Убрать «' + exName(d.ex) + '» из тренировки?')) return; del('sets', workoutSets(d.wid).filter(s => s.order === Number(d.order)).map(s => s.id)); render(); },
+  toggleSet: (d) => { const s = S.sets[d.id]; s.done = s.done ? 0 : 1; put('sets', s); if (s.done) { haptic('medium'); startRest(s, s.rest, nextSetText(s)); } render(); },
+  removeEx: async (d) => { if (!await confirmAsk('Убрать «' + exName(d.ex) + '» из тренировки?')) return; stopRest(restKey(d.wid, d.ex)); del('sets', workoutSets(d.wid).filter(s => s.order === Number(d.order)).map(s => s.id)); render(); },
+  replaceEx: (d) => pickExercise((exId) => {
+    const order = Number(d.order); const all = workoutSets(d.wid);
+    const g = all.filter(s => s.order === order && s.exerciseId === d.ex);
+    if (exId === d.ex) return closeModal();
+    const done = g.filter(s => s.done), undone = g.filter(s => !s.done);
+    const hs = (exerciseHistory(exId, d.wid)[0] || {}).sets || [];
+    const lastW = hs.length ? hs[hs.length - 1].weight : null;
+    // план (повторы, отдых) берём из заменяемого упражнения, вес — из прошлого раза нового
+    const plan = undone.length ? undone : (g.length ? [g[g.length - 1]] : [{ reps: 10 }]);
+    let newOrder = order;
+    if (done.length) { // сделанные подходы остаются в истории старого упражнения, новое встаёт следом
+      newOrder = order + 1;
+      const shift = all.filter(s => s.order > order); shift.forEach(s => { s.order += 1; }); if (shift.length) put('sets', shift);
+    }
+    if (undone.length) del('sets', undone.map(s => s.id));
+    put('sets', plan.map((s, i) => ({ id: uid('s'), workoutId: d.wid, exerciseId: exId, order: newOrder, setNo: i + 1,
+      weight: hs[i] && hs[i].weight != null ? hs[i].weight : lastW ?? null, reps: s.reps ?? null, rest: s.rest ?? null, done: 0, note: '' })));
+    stopRest(restKey(d.wid, d.ex));
+    closeModal(); render(); toast('Заменено на «' + exName(exId) + '»');
+  }, 'Заменить «' + exName(d.ex) + '» на…'),
   moveEx: (d) => {
     const groups = groupSets(workoutSets(d.wid)); const i = groups.findIndex(g => g.order === Number(d.order)); const j = i + Number(d.dir);
     if (j < 0 || j >= groups.length) return;
@@ -707,8 +757,8 @@ const A = {
     const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'trainings-' + today() + '.json'; a.click();
   },
   resetLocal: async () => { if (await confirmAsk('Удалить локальную копию? Данные в Google-таблице останутся.' + (queue.length ? ' Внимание: ' + queue.length + ' изменений ещё не отправлены!' : ''))) { localStorage.removeItem(LS.state); localStorage.removeItem(LS.queue); S = emptyState(); queue = []; render(); pull(true); } },
-  restAdd: () => { rest.end += 30000; drawRest(); if (restPushOn()) api('restUpdate', { id: rest.id, endAt: rest.end }, { keepalive: true }).catch(() => {}); },
-  restStop: () => stopRest(),
+  restAdd: (d) => { const r = rests[d.k]; if (!r) return; r.end += 30000; drawRest(); if (restPushOn()) api('restUpdate', { id: r.id, endAt: r.end }, { keepalive: true }).catch(() => {}); },
+  restStop: (d) => stopRest(d.k),
 };
 function newExerciseModal(name, cb) {
   A.createEx.cb = cb;
@@ -738,6 +788,7 @@ document.addEventListener('change', (e) => {
 function render() {
   const c = cur(); const fn = V[c.v] || V.home;
   $('#app').innerHTML = fn(c);
+  if (document.querySelector('[data-restk]')) drawRest();
   const root = stack[0].v;
   document.querySelectorAll('#tabbar button').forEach(b => b.classList.toggle('active', b.dataset.tab === root));
   if (inTG && tg.BackButton) { stack.length > 1 ? tg.BackButton.show() : tg.BackButton.hide(); }
